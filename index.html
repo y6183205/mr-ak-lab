@@ -1,0 +1,576 @@
+<!DOCTYPE html>
+<html lang="ar">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MR Pro Lab - Iron Sights AK-47 & Pistol</title>
+  <script src="https://aframe.io/releases/1.6.0/aframe.min.js"></script>
+  <style>
+    body { margin: 0; overflow: hidden; background: transparent; font-family: sans-serif; }
+    .hint {
+      position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%);
+      background: rgba(10, 15, 28, 0.9); color: #f8fafc; padding: 10px 18px;
+      border-radius: 12px; font-size: 13px; z-index: 10; text-align: center;
+      border: 1px solid #f59e0b;
+    }
+  </style>
+</head>
+<body>
+  <div class="hint">
+    <b>AR/MR</b> — <b>Grip</b> للمسك | <b>Trigger</b> للإطلاق | <b>B</b> تبديل رش/فردي | <b>A/X</b> سكن (مرتين = استدعاء) | <b>Y مرتين</b> مقاتل
+  </div>
+
+  <script>
+    const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+
+    function playShotSound(isPistol = false) {
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+      const now = audioCtx.currentTime;
+      const dur = isPistol ? 0.11 : 0.14;
+
+      const bufferSize = Math.floor(audioCtx.sampleRate * dur);
+      const buffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < bufferSize; i++) {
+        data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (bufferSize * 0.24));
+      }
+
+      const noise = audioCtx.createBufferSource();
+      noise.buffer = buffer;
+
+      const filter = audioCtx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.setValueAtTime(isPistol ? 2200 : 1550, now);
+      filter.frequency.exponentialRampToValueAtTime(200, now + dur * 0.85);
+
+      const gain = audioCtx.createGain();
+      gain.gain.setValueAtTime(isPistol ? 0.38 : 0.48, now);
+      gain.gain.exponentialRampToValueAtTime(0.01, now + dur);
+
+      noise.connect(filter);
+      filter.connect(gain);
+      gain.connect(audioCtx.destination);
+      noise.start(now);
+
+      const osc = audioCtx.createOscillator();
+      const oscGain = audioCtx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(isPistol ? 210 : 160, now);
+      osc.frequency.exponentialRampToValueAtTime(45, now + 0.08);
+      oscGain.gain.setValueAtTime(0.32, now);
+      oscGain.gain.exponentialRampToValueAtTime(0.01, now + 0.08);
+      osc.connect(oscGain);
+      oscGain.connect(audioCtx.destination);
+      osc.start(now);
+      osc.stop(now + 0.09);
+    }
+
+    function playHitSound(freq = 120, duration = 0.1) {
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+      const now = audioCtx.currentTime;
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(freq, now);
+      osc.frequency.exponentialRampToValueAtTime(40, now + duration);
+      gain.gain.setValueAtTime(0.25, now);
+      gain.gain.exponentialRampToValueAtTime(0.01, now + duration);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(now);
+      osc.stop(now + duration);
+    }
+
+    AFRAME.registerComponent('pro-graphics', {
+      init: function () {
+        const sceneEl = this.el.sceneEl;
+        const applyRenderer = () => {
+          const r = sceneEl.renderer;
+          if (!r) return;
+          r.toneMapping = THREE.ACESFilmicToneMapping;
+          r.toneMappingExposure = 1.15;
+          r.shadowMap.enabled = true;
+          r.shadowMap.type = THREE.PCFSoftShadowMap;
+        };
+        if (sceneEl.hasLoaded) applyRenderer();
+        else sceneEl.addEventListener('loaded', applyRenderer);
+
+        sceneEl.addEventListener('enter-vr', () => {
+          if (sceneEl.is('ar-mode')) {
+            sceneEl.object3D.background = null;
+            document.body.style.background = 'transparent';
+          }
+        });
+      }
+    });
+
+    AFRAME.registerComponent('free-throw-physics', {
+      schema: { floorY: { type: 'number', default: 0.12 } },
+      init: function () {
+        this.velocity = new THREE.Vector3(0, 0, 0);
+        this.isHeld = false;
+        this.gravity = -9.8;
+        this.spin = new THREE.Vector3(0, 0, 0);
+      },
+      tick: function (time, delta) {
+        if (this.isHeld) return;
+        const dt = Math.min(delta / 1000, 0.05);
+        const pos = this.el.object3D.position;
+        const rot = this.el.object3D.rotation;
+
+        if (pos.y > this.data.floorY || this.velocity.lengthSq() > 0.001) {
+          this.velocity.y += this.gravity * dt;
+          pos.addScaledVector(this.velocity, dt);
+          rot.x += this.spin.x * dt;
+          rot.y += this.spin.y * dt;
+
+          if (pos.y < this.data.floorY) {
+            pos.y = this.data.floorY;
+            this.velocity.y = Math.abs(this.velocity.y) * 0.45;
+            this.velocity.x *= 0.85;
+            this.velocity.z *= 0.85;
+            this.spin.multiplyScalar(0.75);
+            if (Math.abs(this.velocity.y) < 0.2) this.velocity.y = 0;
+          }
+        }
+      }
+    });
+
+    AFRAME.registerComponent('fighter-enemy', {
+      schema: { hp: { type: 'number', default: 5 }, speed: { type: 'number', default: 0.95 } },
+      init: function () {
+        this.maxHp = this.data.hp;
+        this.hp = this.data.hp;
+        this.isDead = false;
+        this.attackCooldown = 0;
+        this.punchAnim = 0;
+        this.hitFlash = 0;
+        this.cam = document.querySelector('#camera');
+        this.torso = this.el.querySelector('.torso');
+        this.leftArm = this.el.querySelector('.left-arm');
+        this.rightArm = this.el.querySelector('.right-arm');
+        this.hpFill = this.el.querySelector('.hp-fill');
+        this.hpText = this.el.querySelector('.hp-text');
+        this.updateHpBar();
+      },
+      updateHpBar: function () {
+        const ratio = Math.max(0, this.hp / this.maxHp);
+        const fullWidth = 0.56;
+        const newWidth = Math.max(0.001, fullWidth * ratio);
+        if (this.hpFill) {
+          this.hpFill.setAttribute('width', newWidth);
+          this.hpFill.setAttribute('position', `${-(fullWidth - newWidth) / 2} 0 0.01`);
+          if (ratio > 0.6) this.hpFill.setAttribute('color', '#22c55e');
+          else if (ratio > 0.25) this.hpFill.setAttribute('color', '#f59e0b');
+          else this.hpFill.setAttribute('color', '#ef4444');
+        }
+        if (this.hpText) this.hpText.setAttribute('value', `${Math.max(0, this.hp)}/${this.maxHp}`);
+      },
+      takeDamage: function () {
+        if (this.isDead) return;
+        this.hp -= 1;
+        this.hitFlash = 0.12;
+        this.updateHpBar();
+        playHitSound(220, 0.08);
+        if (this.torso) this.torso.setAttribute('color', '#f8fafc');
+        if (this.hp <= 0) {
+          this.isDead = true;
+          playHitSound(90, 0.28);
+          this.el.setAttribute('animation__die', { property: 'rotation', to: '-85 0 0', dur: 350, easing: 'easeInQuad' });
+          setTimeout(() => { if (this.el.parentNode) this.el.parentNode.removeChild(this.el); }, 900);
+        }
+      },
+      tick: function (time, delta) {
+        if (this.isDead) return;
+        const dt = Math.min(delta / 1000, 0.05);
+        if (this.hitFlash > 0) {
+          this.hitFlash -= dt;
+          if (this.hitFlash <= 0 && this.torso) this.torso.setAttribute('color', '#b91c1c');
+        }
+        const camPos = new THREE.Vector3();
+        this.cam.object3D.getWorldPosition(camPos);
+        const myPos = this.el.object3D.position;
+        const dx = camPos.x - myPos.x;
+        const dz = camPos.z - myPos.z;
+        const dist = Math.hypot(dx, dz);
+        this.el.object3D.rotation.y = Math.atan2(dx, dz);
+
+        if (dist > 1.15) {
+          myPos.x += (dx / dist) * this.data.speed * dt;
+          myPos.z += (dz / dist) * this.data.speed * dt;
+          const bob = Math.sin(time * 0.008) * 0.04;
+          if (this.leftArm) this.leftArm.object3D.position.y = 1.28 + bob;
+          if (this.rightArm) this.rightArm.object3D.position.y = 1.22 - bob;
+        } else {
+          this.attackCooldown -= dt;
+          if (this.attackCooldown <= 0) {
+            this.attackCooldown = 1.1;
+            this.punchAnim = 0.25;
+            playHitSound(100, 0.14);
+          }
+        }
+
+        if (this.punchAnim > 0) {
+          this.punchAnim -= dt;
+          const extend = Math.sin((this.punchAnim / 0.25) * Math.PI) * 0.35;
+          if (this.rightArm) this.rightArm.object3D.position.z = 0.35 + extend;
+        } else if (this.rightArm) {
+          this.rightArm.object3D.position.z = 0.35;
+        }
+      }
+    });
+
+    AFRAME.registerComponent('bullet-mover', {
+      schema: { speed: { type: 'number', default: 30 } },
+      init: function () { this.life = 1.2; },
+      tick: function (time, delta) {
+        const dt = delta / 1000;
+        this.life -= dt;
+        if (this.life <= 0) {
+          if (this.el.parentNode) this.el.parentNode.removeChild(this.el);
+          return;
+        }
+        const dir = new THREE.Vector3(0, 0, -1).applyQuaternion(this.el.object3D.quaternion);
+        this.el.object3D.position.addScaledVector(dir, this.data.speed * dt);
+
+        const bPos = this.el.object3D.position;
+        const enemies = document.querySelectorAll('.enemy-entity');
+        for (let i = 0; i < enemies.length; i++) {
+          const enemy = enemies[i];
+          const comp = enemy.components['fighter-enemy'];
+          if (!comp || comp.isDead) continue;
+          const ePos = enemy.object3D.position;
+          if (Math.hypot(bPos.x - ePos.x, bPos.z - ePos.z) < 0.42 && bPos.y >= 0.1 && bPos.y <= 1.85) {
+            comp.takeDamage();
+            if (this.el.parentNode) this.el.parentNode.removeChild(this.el);
+            return;
+          }
+        }
+      }
+    });
+
+    AFRAME.registerComponent('double-y-spawner', {
+      init: function () {
+        this.lastYTime = 0;
+        this.el.addEventListener('ybuttondown', () => {
+          const now = performance.now();
+          if (now - this.lastYTime > 40 && now - this.lastYTime < 450) {
+            this.spawnFighter();
+            this.lastYTime = 0;
+          } else {
+            this.lastYTime = now;
+          }
+        });
+      },
+      spawnFighter: function () {
+        const cam = document.querySelector('#camera');
+        const camPos = new THREE.Vector3();
+        const camDir = new THREE.Vector3();
+        cam.object3D.getWorldPosition(camPos);
+        cam.object3D.getWorldDirection(camDir);
+        camDir.y = 0;
+        camDir.normalize();
+        const spawnPos = camPos.clone().addScaledVector(camDir, 3.0);
+
+        const enemy = document.createElement('a-entity');
+        enemy.setAttribute('class', 'enemy-entity');
+        enemy.setAttribute('position', `${spawnPos.x} 0 ${spawnPos.z}`);
+        enemy.setAttribute('fighter-enemy', 'hp: 5; speed: 0.95');
+        enemy.innerHTML = `
+          <a-entity position="0 2.05 0">
+            <a-plane width="0.62" height="0.12" color="#0f172a" material="shader: flat; side: double"></a-plane>
+            <a-plane class="hp-fill" width="0.56" height="0.075" position="0 0 0.01" color="#22c55e" material="shader: flat; side: double"></a-plane>
+            <a-text class="hp-text" value="5/5" align="center" position="0 0.11 0.01" scale="0.45 0.45 0.45" color="#ffffff"></a-text>
+          </a-entity>
+          <a-sphere position="0 1.62 0" radius="0.155" color="#f5d0b5"></a-sphere>
+          <a-sphere position="0 1.67 -0.01" radius="0.168" theta-length="95" color="#1e293b" material="roughness: 0.5; metalness: 0.4"></a-sphere>
+          <a-box position="0 1.64 0.14" width="0.22" height="0.065" depth="0.045" color="#020617" material="metalness: 0.9; roughness: 0.15"></a-box>
+          <a-box position="0 1.64 0.165" width="0.19" height="0.04" depth="0.01" color="#38bdf8" material="shader: flat"></a-box>
+          <a-box class="torso" position="0 1.2 0" width="0.46" height="0.58" depth="0.24" color="#b91c1c" material="roughness: 0.6"></a-box>
+          <a-box position="0 1.22 0.13" width="0.34" height="0.38" depth="0.05" color="#0f172a" material="metalness: 0.5"></a-box>
+          <a-box class="left-arm" position="-0.28 1.28 0.3" rotation="-35 15 0" width="0.13" height="0.13" depth="0.4" color="#991b1b"></a-box>
+          <a-box class="right-arm" position="0.28 1.22 0.35" rotation="-25 -15 0" width="0.13" height="0.13" depth="0.42" color="#991b1b"></a-box>
+          <a-box position="-0.15 0.45 -0.06" width="0.16" height="0.88" depth="0.18" color="#1e293b"></a-box>
+          <a-box position="0.15 0.45 0.08" width="0.16" height="0.88" depth="0.18" color="#1e293b"></a-box>
+        `;
+        this.el.sceneEl.appendChild(enemy);
+        playHitSound(180, 0.12);
+      }
+    });
+
+    AFRAME.registerComponent('weapon-controller', {
+      init: function () {
+        this.grabbed = null;
+        this.grabbedType = null;
+        this.prevPos = new THREE.Vector3();
+        this.currPos = new THREE.Vector3();
+        this.handVel = new THREE.Vector3();
+        this.grabDistance = 0.45;
+
+        this.isFiring = false;
+        this.fireCooldown = 0;
+        this.recoilAmount = 0;
+        this.muzzleFlashTimer = 0;
+
+        this.skinIndex = 0;
+        this.skins = [
+          { name: 'CLASSIC', metal: '#1c1f24', wood: '#7c2d12', emissive: '#000000', emInt: 0 },
+          { name: 'GOLD', metal: '#eab308', wood: '#451a03', emissive: '#ca8a04', emInt: 0.25 },
+          { name: 'NEON', metal: '#0f172a', wood: '#0284c7', emissive: '#06b6d4', emInt: 0.65 }
+        ];
+
+        this.fireMode = 'auto';
+        this.lastRecallTime = 0;
+
+        this.el.addEventListener('gripdown', () => this.tryGrab());
+        this.el.addEventListener('gripup', () => this.release());
+
+        this.el.addEventListener('triggerdown', () => {
+          if (!this.grabbed) return;
+          if (this.grabbedType === 'pistol' || this.fireMode === 'single') {
+            this.fireShot();
+          } else {
+            this.isFiring = true;
+          }
+        });
+        this.el.addEventListener('triggerup', () => { this.isFiring = false; });
+
+        this.el.addEventListener('bbuttondown', () => {
+          this.fireMode = this.fireMode === 'auto' ? 'single' : 'auto';
+          this.updateHud();
+          playHitSound(this.fireMode === 'auto' ? 420 : 280, 0.06);
+        });
+
+        const onSkinOrRecall = () => {
+          const now = performance.now();
+          if (now - this.lastRecallTime < 420) {
+            this.recallAk();
+            this.lastRecallTime = 0;
+          } else {
+            this.lastRecallTime = now;
+            this.cycleSkin();
+          }
+        };
+        this.el.addEventListener('abuttondown', onSkinOrRecall);
+        this.el.addEventListener('xbuttondown', onSkinOrRecall);
+      },
+      updateHud: function () {
+        const hud = document.querySelector('#hudText');
+        if (!hud) return;
+        const skinName = this.skins[this.skinIndex].name;
+        const modeAr = this.fireMode === 'auto' ? 'رشاش' : 'فردي';
+        hud.setAttribute('value', `AK SKIN: ${skinName}  |  MODE: ${modeAr}`);
+      },
+      cycleSkin: function () {
+        this.skinIndex = (this.skinIndex + 1) % this.skins.length;
+        const s = this.skins[this.skinIndex];
+        const ak = document.querySelector('#ak47');
+        if (!ak) return;
+
+        ak.querySelectorAll('.ak-metal').forEach((el) => {
+          el.setAttribute('color', s.metal);
+          el.setAttribute('material', `metalness: 0.9; roughness: 0.22; emissive: ${s.emissive}; emissiveIntensity: ${s.emInt}`);
+        });
+        ak.querySelectorAll('.ak-wood').forEach((el) => {
+          el.setAttribute('color', s.wood);
+          el.setAttribute('material', `roughness: 0.42; metalness: 0.1; emissive: ${s.emissive}; emissiveIntensity: ${s.emInt * 0.4}`);
+        });
+        this.updateHud();
+        playHitSound(340, 0.07);
+      },
+      recallAk: function () {
+        const ak = document.querySelector('#ak47');
+        const cam = document.querySelector('#camera');
+        if (!ak || !cam) return;
+        const camPos = new THREE.Vector3();
+        const camDir = new THREE.Vector3();
+        cam.object3D.getWorldPosition(camPos);
+        cam.object3D.getWorldDirection(camDir);
+        camDir.y = 0;
+        camDir.normalize();
+        const target = camPos.clone().addScaledVector(camDir, 0.9);
+        ak.object3D.position.set(target.x, 1.05, target.z);
+        ak.object3D.rotation.set(0, 0, 0);
+        ak.components['free-throw-physics'].velocity.set(0, 0, 0);
+        ak.components['free-throw-physics'].spin.set(0, 0, 0);
+      },
+      tick: function (time, delta) {
+        const dt = Math.min(Math.max(delta / 1000, 0.001), 0.05);
+        this.el.object3D.getWorldPosition(this.currPos);
+        this.handVel.subVectors(this.currPos, this.prevPos).divideScalar(dt);
+        this.prevPos.copy(this.currPos);
+
+        if (this.grabbed) {
+          this.recoilAmount = THREE.MathUtils.lerp(this.recoilAmount, 0, dt * 15);
+          const quat = new THREE.Quaternion();
+          this.el.object3D.getWorldQuaternion(quat);
+
+          const recoilOffset = new THREE.Vector3(0, this.recoilAmount * 0.02, this.recoilAmount * 0.08);
+          recoilOffset.applyQuaternion(quat);
+
+          this.grabbed.object3D.position.copy(this.currPos).add(recoilOffset);
+          this.grabbed.object3D.quaternion.copy(quat);
+          this.grabbed.object3D.rotateX(this.recoilAmount * 0.12);
+
+          const flash = this.grabbed.querySelector('.muzzle-flash');
+          if (flash) {
+            if (this.muzzleFlashTimer > 0) {
+              this.muzzleFlashTimer -= dt;
+              flash.setAttribute('visible', true);
+            } else {
+              flash.setAttribute('visible', false);
+            }
+          }
+
+          this.fireCooldown -= dt;
+          if (this.isFiring && this.fireCooldown <= 0 && this.grabbedType === 'ak' && this.fireMode === 'auto') {
+            this.fireShot();
+            this.fireCooldown = 0.11;
+          }
+        }
+      },
+      tryGrab: function () {
+        if (this.grabbed) return;
+        const ak = document.querySelector('#ak47');
+        const pistol = document.querySelector('#pistol');
+        const akDist = ak ? this.currPos.distanceTo(ak.object3D.getWorldPosition(new THREE.Vector3())) : 999;
+        const pDist = pistol ? this.currPos.distanceTo(pistol.object3D.getWorldPosition(new THREE.Vector3())) : 999;
+
+        if (akDist < this.grabDistance && akDist <= pDist) {
+          this.grabbed = ak;
+          this.grabbedType = 'ak';
+          ak.components['free-throw-physics'].isHeld = true;
+        } else if (pDist < this.grabDistance) {
+          this.grabbed = pistol;
+          this.grabbedType = 'pistol';
+          pistol.components['free-throw-physics'].isHeld = true;
+        }
+      },
+      release: function () {
+        if (!this.grabbed) return;
+        this.isFiring = false;
+        const flash = this.grabbed.querySelector('.muzzle-flash');
+        if (flash) flash.setAttribute('visible', false);
+        const comp = this.grabbed.components['free-throw-physics'];
+        comp.isHeld = false;
+        comp.velocity.copy(this.handVel).multiplyScalar(1.25);
+        comp.spin.set(this.handVel.z * 2, this.handVel.x * 2, 0);
+        this.grabbed = null;
+        this.grabbedType = null;
+      },
+      fireShot: function () {
+        if (!this.grabbed) return;
+        const isPistol = this.grabbedType === 'pistol';
+        playShotSound(isPistol);
+        this.recoilAmount = isPistol ? 0.75 : 1.0;
+        this.muzzleFlashTimer = 0.045;
+
+        const muzzle = this.grabbed.querySelector('.muzzle-point');
+        const startPos = new THREE.Vector3();
+        const startQuat = new THREE.Quaternion();
+        muzzle.object3D.getWorldPosition(startPos);
+        this.grabbed.object3D.getWorldQuaternion(startQuat);
+
+        const bullet = document.createElement('a-box');
+        bullet.setAttribute('width', isPistol ? '0.016' : '0.022');
+        bullet.setAttribute('height', isPistol ? '0.016' : '0.022');
+        bullet.setAttribute('depth', isPistol ? '0.22' : '0.34');
+        bullet.setAttribute('color', isPistol ? '#38bdf8' : '#fbbf24');
+        bullet.setAttribute('material', `shader: flat; emissive: ${isPistol ? '#0ea5e9' : '#f59e0b'}`);
+        bullet.setAttribute('bullet-mover', `speed: ${isPistol ? 34 : 30}`);
+        bullet.object3D.position.copy(startPos);
+        bullet.object3D.quaternion.copy(startQuat);
+        this.el.sceneEl.appendChild(bullet);
+      }
+    });
+  </script>
+
+  <a-scene
+    pro-graphics
+    vr-mode-ui="enabled: true"
+    webxr="requiredFeatures: local-floor; optionalFeatures: bounded-floor, hand-tracking, layers"
+    renderer="alpha: true; antialias: true; colorManagement: true"
+    shadow="type: pcfsoft"
+  >
+    <a-light type="ambient" color="#e2e8f0" intensity="0.85"></a-light>
+    <a-light type="directional" position="2.5 5 3" color="#fff7ed" intensity="1.35" cast-shadow="true"></a-light>
+    <a-light type="directional" position="-2.5 2.5 -2" color="#38bdf8" intensity="0.65"></a-light>
+
+    <a-entity position="0 1.65 -2.2">
+      <a-plane width="1.35" height="0.22" color="#090d16" material="shader: flat; opacity: 0.72; side: double"></a-plane>
+      <a-text id="hudText" value="AK SKIN: CLASSIC  |  MODE: رشاش" align="center" scale="0.48 0.48 0.48" color="#f8fafc"></a-text>
+    </a-entity>
+
+    <!-- طاولة خشبية -->
+    <a-entity id="table" position="0 0 -1.2">
+      <a-box position="0 0.78 0" width="1.65" height="0.06" depth="0.75" color="#5c2d16" material="roughness: 0.4; metalness: 0.08" shadow="cast: true; receive: true"></a-box>
+      <a-box position="0 0.745 0" width="1.58" height="0.02" depth="0.68" color="#1e293b" material="metalness: 0.85; roughness: 0.25"></a-box>
+      <a-box position="-0.72 0.39 -0.28" width="0.07" height="0.78" depth="0.07" color="#0f172a" material="metalness: 0.88; roughness: 0.22"></a-box>
+      <a-box position="0.72 0.39 -0.28" width="0.07" height="0.78" depth="0.07" color="#0f172a" material="metalness: 0.88; roughness: 0.22"></a-box>
+      <a-box position="-0.72 0.39 0.28" width="0.07" height="0.78" depth="0.07" color="#0f172a" material="metalness: 0.88; roughness: 0.22"></a-box>
+      <a-box position="0.72 0.39 0.28" width="0.07" height="0.78" depth="0.07" color="#0f172a" material="metalness: 0.88; roughness: 0.22"></a-box>
+    </a-entity>
+
+    <!-- كلاشينكوف AK-47 مع نيشان حديدي طبيعي دقيق -->
+    <a-entity id="ak47" class="grabbable" free-throw-physics position="-0.25 0.92 -1.2">
+      <a-box class="ak-metal" position="0 0 0" width="0.044" height="0.072" depth="0.28" color="#1c1f24" material="metalness: 0.9; roughness: 0.22"></a-box>
+      <a-cylinder class="ak-metal" position="0 0.032 0.01" rotation="90 0 0" radius="0.021" height="0.24" color="#272b33" material="metalness: 0.9; roughness: 0.22"></a-cylinder>
+      <a-box class="ak-metal" position="0.032 0.018 -0.02" width="0.028" height="0.01" depth="0.018" color="#475569" material="metalness: 0.92; roughness: 0.2"></a-box>
+
+      <!-- نيشان خلفي طبيعي (U-Notch دقيق) -->
+      <a-box class="ak-metal" position="0 0.041 -0.105" width="0.026" height="0.012" depth="0.038" color="#111827" material="metalness: 0.92; roughness: 0.25"></a-box>
+      <a-box class="ak-metal" position="-0.009 0.05 -0.105" width="0.006" height="0.011" depth="0.012" color="#0f172a" material="metalness: 0.95; roughness: 0.2"></a-box>
+      <a-box class="ak-metal" position="0.009 0.05 -0.105" width="0.006" height="0.011" depth="0.012" color="#0f172a" material="metalness: 0.95; roughness: 0.2"></a-box>
+
+      <!-- شعيرة أمامية طبيعية (إبرة رفيعة + جناحين) -->
+      <a-box class="ak-metal" position="0 0.024 -0.525" width="0.014" height="0.034" depth="0.016" color="#111827" material="metalness: 0.92; roughness: 0.25"></a-box>
+      <a-box class="ak-metal" position="0 0.048 -0.525" width="0.0035" height="0.018" depth="0.006" color="#090d16" material="metalness: 0.96; roughness: 0.18"></a-box>
+      <a-box class="ak-metal" position="-0.009 0.047 -0.525" width="0.003" height="0.015" depth="0.008" color="#111827" material="metalness: 0.92; roughness: 0.25"></a-box>
+      <a-box class="ak-metal" position="0.009 0.047 -0.525" width="0.003" height="0.015" depth="0.008" color="#111827" material="metalness: 0.92; roughness: 0.25"></a-box>
+
+      <a-box class="ak-wood" position="0 0.022 -0.22" width="0.036" height="0.03" depth="0.16" color="#8a3d14" material="roughness: 0.42; metalness: 0.1"></a-box>
+      <a-box class="ak-wood" position="0 -0.012 -0.22" width="0.04" height="0.038" depth="0.16" color="#7c2d12" material="roughness: 0.42; metalness: 0.1"></a-box>
+      <a-cylinder class="ak-metal" position="0 -0.002 -0.34" rotation="90 0 0" radius="0.0095" height="0.44" color="#14171c" material="metalness: 0.94; roughness: 0.2"></a-cylinder>
+      <a-cylinder class="ak-metal" position="0 0.026 -0.28" rotation="90 0 0" radius="0.009" height="0.24" color="#1e2229" material="metalness: 0.9; roughness: 0.25"></a-cylinder>
+      <a-cylinder class="ak-metal" position="0 -0.002 -0.575" rotation="90 0 0" radius="0.012" height="0.04" color="#0f172a" material="metalness: 0.95; roughness: 0.18"></a-cylinder>
+      <a-box class="ak-wood" position="0 -0.012 0.255" rotation="8 0 0" width="0.038" height="0.068" depth="0.24" color="#7c2d12" material="roughness: 0.42; metalness: 0.1"></a-box>
+      <a-box class="ak-wood" position="0 -0.075 0.095" rotation="-22 0 0" width="0.03" height="0.115" depth="0.042" color="#6b2610" material="roughness: 0.46; metalness: 0.1"></a-box>
+      <a-box class="ak-metal" position="0 -0.065 -0.05" rotation="12 0 0" width="0.03" height="0.08" depth="0.064" color="#27272a" material="metalness: 0.88; roughness: 0.28"></a-box>
+      <a-box class="ak-metal" position="0 -0.132 -0.072" rotation="26 0 0" width="0.029" height="0.08" depth="0.062" color="#1f2937" material="metalness: 0.88; roughness: 0.28"></a-box>
+      <a-box class="ak-metal" position="0 -0.192 -0.112" rotation="40 0 0" width="0.028" height="0.07" depth="0.06" color="#18181b" material="metalness: 0.9; roughness: 0.25"></a-box>
+
+      <a-entity class="muzzle-point" position="0 0.022 -0.605"></a-entity>
+      <a-sphere class="muzzle-flash" position="0 0.022 -0.63" radius="0.08" color="#fde047" material="shader: flat; opacity: 0.95" visible="false"></a-sphere>
+    </a-entity>
+
+    <!-- مسدس تكتيكي مع نيشان حديدي طبيعي دقيق -->
+    <a-entity id="pistol" class="grabbable" free-throw-physics position="0.38 0.88 -1.2">
+      <a-box position="0 0.02 0" width="0.032" height="0.036" depth="0.19" color="#1e293b" material="metalness: 0.92; roughness: 0.2"></a-box>
+      <!-- نيشان خلفي للمسدس -->
+      <a-box position="-0.008 0.043 0.075" width="0.007" height="0.009" depth="0.012" color="#0f172a" material="metalness: 0.95"></a-box>
+      <a-box position="0.008 0.043 0.075" width="0.007" height="0.009" depth="0.012" color="#0f172a" material="metalness: 0.95"></a-box>
+      <!-- شعيرة أمامية للمسدس -->
+      <a-box position="0 0.0435 -0.08" width="0.004" height="0.01" depth="0.012" color="#090d16" material="metalness: 0.96"></a-box>
+      <a-box position="0 -0.045 0.055" rotation="-16 0 0" width="0.028" height="0.095" depth="0.038" color="#0f172a" material="roughness: 0.7"></a-box>
+      <a-entity class="muzzle-point" position="0 0.022 -0.12"></a-entity>
+      <a-sphere class="muzzle-flash" position="0 0.022 -0.14" radius="0.045" color="#38bdf8" material="shader: flat; opacity: 0.92" visible="false"></a-sphere>
+    </a-entity>
+
+    <!-- اللاعب -->
+    <a-entity id="rig" position="0 0 0">
+      <a-camera id="camera" position="0 1.6 0"></a-camera>
+
+      <a-entity id="leftHand"
+                hand-controls="hand: left; handModelStyle: lowPoly; color: #38bdf8"
+                weapon-controller
+                double-y-spawner>
+      </a-entity>
+
+      <a-entity id="rightHand"
+                hand-controls="hand: right; handModelStyle: lowPoly; color: #f43f5e"
+                weapon-controller>
+      </a-entity>
+    </a-entity>
+  </a-scene>
+</body>
+</html>
